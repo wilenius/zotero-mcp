@@ -316,54 +316,57 @@ def create_chroma_client(config_path: Optional[str] = None) -> ChromaClient:
     """
     Create a ChromaClient instance from configuration.
     
+    Configuration is loaded with the following precedence:
+    1. Configuration file (config_path)
+    2. Environment variables
+    3. Default values
+
     Args:
         config_path: Path to configuration file
         
     Returns:
         Configured ChromaClient instance
     """
-    # Default configuration
-    config = {
-        "collection_name": "zotero_library",
-        "embedding_model": "default",
-        "embedding_config": {}
-    }
-    
-    # Load configuration from file if it exists
+    # 1. Load from file first, as it has the highest precedence
+    file_config = {}
     if config_path and os.path.exists(config_path):
         try:
             with open(config_path, 'r') as f:
-                file_config = json.load(f)
-                config.update(file_config.get("semantic_search", {}))
+                loaded_json = json.load(f)
+                file_config = loaded_json.get("semantic_search", {})
         except Exception as e:
             logger.warning(f"Error loading config from {config_path}: {e}")
+
+    # 2. Determine configuration, falling back to environment variables and then defaults
     
-    # Load configuration from environment variables
-    env_embedding_model = os.getenv("ZOTERO_EMBEDDING_MODEL")
-    if env_embedding_model:
-        config["embedding_model"] = env_embedding_model
+    # Collection name
+    collection_name = file_config.get("collection_name", "zotero_library")
     
-    # Set up embedding config from environment
-    if config["embedding_model"] == "openai":
-        openai_api_key = os.getenv("OPENAI_API_KEY")
-        openai_model = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
-        if openai_api_key:
-            config["embedding_config"] = {
-                "api_key": openai_api_key,
-                "model_name": openai_model
-            }
+    # Embedding model
+    embedding_model = file_config.get("embedding_model")
+    if not embedding_model:
+        embedding_model = os.getenv("ZOTERO_EMBEDDING_MODEL", "default")
+
+    # Embedding configuration
+    embedding_config = file_config.get("embedding_config", {})
     
-    elif config["embedding_model"] == "gemini":
-        gemini_api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-        gemini_model = os.getenv("GEMINI_EMBEDDING_MODEL", "models/text-embedding-004")
-        if gemini_api_key:
-            config["embedding_config"] = {
-                "api_key": gemini_api_key,
-                "model_name": gemini_model
-            }
+    # If embedding_config is not in the file, populate it from environment variables
+    if not embedding_config:
+        if embedding_model == "openai":
+            if api_key := os.getenv("OPENAI_API_KEY"):
+                embedding_config = {
+                    "api_key": api_key,
+                    "model_name": os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
+                }
+        elif embedding_model == "gemini":
+            if api_key := (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")):
+                embedding_config = {
+                    "api_key": api_key,
+                    "model_name": os.getenv("GEMINI_EMBEDDING_MODEL", "models/text-embedding-004")
+                }
     
     return ChromaClient(
-        collection_name=config["collection_name"],
-        embedding_model=config["embedding_model"],
-        embedding_config=config["embedding_config"]
+        collection_name=collection_name,
+        embedding_model=embedding_model,
+        embedding_config=embedding_config
     )
