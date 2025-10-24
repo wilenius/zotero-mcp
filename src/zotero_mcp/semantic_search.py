@@ -177,6 +177,9 @@ class ZoteroSemanticSearch:
             metadata["has_fulltext"] = True
             if data.get("fulltextSource"):
                 metadata["fulltext_source"] = data.get("fulltextSource")
+            # Also store extraction settings to detect changes
+            if data.get("pdf_max_pages") is not None:
+                metadata["pdf_max_pages"] = data.get("pdf_max_pages")
         
         # Add tags as a single string
         if tags := data.get("tags"):
@@ -227,7 +230,12 @@ class ZoteroSemanticSearch:
         
         return False
     
-    def _get_items_from_source(self, limit: Optional[int] = None, extract_fulltext: bool = False) -> List[Dict[str, Any]]:
+    def _get_items_from_source(
+        self,
+        limit: Optional[int] = None,
+        extract_fulltext: bool = False,
+        force_full_rebuild: bool = False
+    ) -> List[Dict[str, Any]]:
         """
         Get items from either local database or API.
         
@@ -237,22 +245,33 @@ class ZoteroSemanticSearch:
         Args:
             limit: Optional limit on number of items
             extract_fulltext: Whether to extract fulltext content
+            force_full_rebuild: Whether to force a full rebuild
             
         Returns:
             List of items in API-compatible format
         """
         if extract_fulltext and is_local_mode():
-            return self._get_items_from_local_db(limit, extract_fulltext=extract_fulltext)
+            return self._get_items_from_local_db(
+                limit,
+                extract_fulltext=extract_fulltext,
+                force_full_rebuild=force_full_rebuild
+            )
         else:
             return self._get_items_from_api(limit)
     
-    def _get_items_from_local_db(self, limit: Optional[int] = None, extract_fulltext: bool = False) -> List[Dict[str, Any]]:
+    def _get_items_from_local_db(
+        self,
+        limit: Optional[int] = None,
+        extract_fulltext: bool = False,
+        force_full_rebuild: bool = False
+    ) -> List[Dict[str, Any]]:
         """
         Get items from local Zotero database.
         
         Args:
             limit: Optional limit on number of items
             extract_fulltext: Whether to extract fulltext content
+            force_full_rebuild: Whether to force a full rebuild
             
         Returns:
             List of items in API-compatible format
@@ -262,7 +281,6 @@ class ZoteroSemanticSearch:
         try:
             # Load per-run config, including extraction limits if provided
             pdf_max_pages = None
-            # If semantic_search config file exists, prefer its setting
             try:
                 if self.config_path and os.path.exists(self.config_path):
                     with open(self.config_path, 'r') as _f:
@@ -278,85 +296,73 @@ class ZoteroSemanticSearch:
                 candidate_count = len(local_items)
                 sys.stderr.write(f"Found {candidate_count} candidate items.\n")
 
-                # Optional deduplication: if preprint and journalArticle share a DOI/title, keep journalArticle
-                # Build index by (normalized DOI or normalized title)
+                # Deduplication logic (unchanged)
                 def norm(s: Optional[str]) -> Optional[str]:
-                    if not s:
-                        return None
+                    if not s: return None
                     return "".join(s.lower().split())
 
                 key_to_best = {}
                 for it in local_items:
                     doi_key = ("doi", norm(getattr(it, "doi", None))) if getattr(it, "doi", None) else None
                     title_key = ("title", norm(getattr(it, "title", None))) if getattr(it, "title", None) else None
-
                     def consider(k):
-                        if not k:
-                            return
+                        if not k: return
                         cur = key_to_best.get(k)
-                        # Prefer journalArticle over preprint; otherwise keep first
-                        if cur is None:
+                        if cur is None or (
+                            prefer_types := {"journalArticle": 2, "preprint": 1}
+                        ).get(getattr(it, "item_type", ""), 0) > prefer_types.get(getattr(cur, "item_type", ""), 0):
                             key_to_best[k] = it
-                        else:
-                            prefer_types = {"journalArticle": 2, "preprint": 1}
-                            cur_score = prefer_types.get(getattr(cur, "item_type", ""), 0)
-                            new_score = prefer_types.get(getattr(it, "item_type", ""), 0)
-                            if new_score > cur_score:
-                                key_to_best[k] = it
-
                     consider(doi_key)
                     consider(title_key)
 
-                # If a preprint loses against a journal article for same DOI/title, drop it
                 filtered_items = []
                 for it in local_items:
-                    # If there is a journalArticle alternative for same DOI or title, and this is preprint, drop
                     if getattr(it, "item_type", None) == "preprint":
                         k_doi = ("doi", norm(getattr(it, "doi", None))) if getattr(it, "doi", None) else None
                         k_title = ("title", norm(getattr(it, "title", None))) if getattr(it, "title", None) else None
-                        drop = False
-                        for k in (k_doi, k_title):
-                            if not k:
-                                continue
-                            best = key_to_best.get(k)
-                            if best is not None and best is not it and getattr(best, "item_type", None) == "journalArticle":
-                                drop = True
-                                break
-                        if drop:
-                            continue
+                        drop = any(
+                            (best := key_to_best.get(k)) and best is not it and getattr(best, "item_type", None) == "journalArticle"
+                            for k in (k_doi, k_title) if k
+                        )
+                        if drop: continue
                     filtered_items.append(it)
 
                 local_items = filtered_items
                 total_to_extract = len(local_items)
                 if total_to_extract != candidate_count:
-                    try:
-                        sys.stderr.write(f"After filtering/dedup: {total_to_extract} items to process. Extracting content...\n")
-                    except Exception:
-                        pass
-                else:
-                    try:
-                        sys.stderr.write("Extracting content...\n")
-                    except Exception:
-                        pass
+                    sys.stderr.write(f"After filtering/dedup: {total_to_extract} items to process.\n")
 
-                # Phase 2: selectively extract fulltext only when requested
+                # Phase 2: selectively extract fulltext
                 if extract_fulltext:
-                    extracted = 0
-                    for it in local_items:
+                    skipped_extraction = 0
+                    extracted_count = 0
+                    sys.stderr.write(f"Checking {total_to_extract} items for fulltext extraction...\n")
+
+                    for i, it in enumerate(local_items):
+                        # Optimization: check if we can skip extraction
+                        if not force_full_rebuild:
+                            existing_meta = self.chroma_client.get_document_metadata(it.key)
+                            if existing_meta and existing_meta.get("has_fulltext"):
+                                # Also check if extraction settings changed, forcing re-extraction
+                                old_max_pages = existing_meta.get("pdf_max_pages")
+                                if old_max_pages is None or pdf_max_pages == old_max_pages:
+                                    skipped_extraction += 1
+                                    continue
+
+                        # Extract if not skipped
                         if not getattr(it, "fulltext", None):
                             text = reader.extract_fulltext_for_item(it.item_id)
                             if text:
-                                # Support new (text, source) return format
                                 if isinstance(text, tuple) and len(text) == 2:
                                     it.fulltext, it.fulltext_source = text[0], text[1]
                                 else:
                                     it.fulltext = text
-                        extracted += 1
-                        if extracted % 25 == 0 and total_to_extract:
-                            try:
-                                sys.stderr.write(f"Extracted content for {extracted}/{total_to_extract} items...\n")
-                            except Exception:
-                                pass
+
+                        extracted_count += 1
+                        if (i + 1) % 50 == 0:
+                             sys.stderr.write(f"  ...processed {i+1}/{total_to_extract} (extracted: {extracted_count}, skipped: {skipped_extraction})\n")
+
+                    sys.stderr.write(f"Extraction complete (extracted: {extracted_count}, skipped: {skipped_extraction})\n")
                 else:
                     # Skip fulltext extraction for faster processing
                     for it in local_items:
@@ -379,6 +385,7 @@ class ZoteroSemanticSearch:
                             # Include fulltext only when extracted
                             "fulltext": getattr(item, 'fulltext', None) or "" if extract_fulltext else "",
                             "fulltextSource": getattr(item, 'fulltext_source', None) or "" if extract_fulltext else "",
+                            "pdf_max_pages": pdf_max_pages,
                             "dateAdded": item.date_added,
                             "dateModified": item.date_modified,
                             "creators": self._parse_creators_string(item.creators) if item.creators else []
@@ -526,7 +533,11 @@ class ZoteroSemanticSearch:
             
             # Get all items from either local DB or API
             # Get all items from either local DB or API
-            all_items = self._get_items_from_source(limit=limit, extract_fulltext=extract_fulltext)
+            all_items = self._get_items_from_source(
+                limit=limit,
+                extract_fulltext=extract_fulltext,
+                force_full_rebuild=force_full_rebuild
+            )
             
             stats["total_items"] = len(all_items)
             logger.info(f"Found {stats['total_items']} items to process")

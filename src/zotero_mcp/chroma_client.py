@@ -311,6 +311,16 @@ class ChromaClient:
         except Exception:
             return False
 
+    def get_document_metadata(self, doc_id: str) -> Optional[Dict[str, Any]]:
+        """Get metadata for a document by its ID."""
+        try:
+            results = self.collection.get(ids=[doc_id], include=["metadatas"])
+            if results and results.get("ids") and results.get("metadatas"):
+                return results["metadatas"][0]
+        except Exception:
+            pass
+        return None
+
 
 def create_chroma_client(config_path: Optional[str] = None) -> ChromaClient:
     """
