@@ -140,6 +140,17 @@ def main():
         action="store_true",
         help="Run in read-only mode (skip all database updates, use pre-built database)",
     )
+    server_parser.add_argument(
+        "--no-keys",
+        action="store_true",
+        help=(
+            "Skip key-based Zotero API enrichment for semantic search results. "
+            "Instead, enrich via title/author search. Useful when the vector "
+            "database was built on a different machine whose local item keys are "
+            "not present in the Zotero Web API. "
+            "Equivalent to setting ZOTERO_NO_KEYS=true."
+        ),
+    )
 
     # Setup command
     setup_parser = subparsers.add_parser("setup", help="Configure zotero-mcp (Claude Desktop or standalone)")
@@ -566,6 +577,9 @@ def main():
         # Set read-only mode if requested (disables all database updates)
         if getattr(args, "read_only", False):
             os.environ["ZOTERO_MCP_READ_ONLY"] = "true"
+        # Skip key-based enrichment when vector DB was built on a different machine
+        if getattr(args, "no_keys", False):
+            os.environ["ZOTERO_NO_KEYS"] = "true"
         # Ensure environment is initialized (Claude config or standalone config)
         setup_zotero_environment()
         if transport == "stdio":

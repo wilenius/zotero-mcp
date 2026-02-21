@@ -6,6 +6,7 @@ with the existing Zotero client to enable vector-based similarity search
 over research libraries.
 """
 
+import concurrent.futures
 import json
 import os
 import sys
@@ -39,21 +40,33 @@ def suppress_stdout():
 
 class ZoteroSemanticSearch:
     """Semantic search interface for Zotero libraries using ChromaDB."""
-    
-    def __init__(self, 
+
+    def __init__(self,
                  chroma_client: Optional[ChromaClient] = None,
-                 config_path: Optional[str] = None):
+                 config_path: Optional[str] = None,
+                 no_keys: bool = False):
         """
         Initialize semantic search.
-        
+
         Args:
             chroma_client: Optional ChromaClient instance
             config_path: Path to configuration file
+            no_keys: Skip key-based API enrichment and use title/author search
+                instead.  Useful when the ChromaDB was built on a different
+                machine whose local item keys are not present in the Zotero Web
+                API.  Can also be set via the ZOTERO_NO_KEYS env var.
         """
         self.chroma_client = chroma_client or create_chroma_client(config_path)
         self.zotero_client = get_zotero_client()
         self.config_path = config_path
-        
+
+        # Enrichment strategy settings
+        self.no_keys = no_keys or os.environ.get(
+            "ZOTERO_NO_KEYS", ""
+        ).lower() in ("1", "true", "yes")
+        # Per-request timeout (seconds) for Zotero API calls; 0 = no timeout
+        self._enrich_timeout = float(os.environ.get("ZOTERO_ENRICH_TIMEOUT", "5"))
+
         # Load update configuration
         self.update_config = self._load_update_config()
     
@@ -679,46 +692,169 @@ class ZoteroSemanticSearch:
                 "error": str(e)
             }
     
+    def _fetch_item_api(self, item_key: str) -> Dict[str, Any]:
+        """
+        Fetch a single item from the Zotero API with a configurable timeout.
+
+        Raises TimeoutError or any pyzotero exception on failure.
+        """
+        if self._enrich_timeout > 0:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(self.zotero_client.item, item_key)
+                try:
+                    return future.result(timeout=self._enrich_timeout)
+                except concurrent.futures.TimeoutError:
+                    raise TimeoutError(
+                        f"Zotero API request timed out after {self._enrich_timeout}s"
+                    )
+        return self.zotero_client.item(item_key)
+
+    def _enrich_via_search(self, item_key: str, metadata: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Find a Zotero item via title/author search when key-based lookup fails
+        or is disabled (--no-keys).
+
+        Returns the best-matching API item, or None if not found.
+        """
+        title = metadata.get("title", "").strip()
+        if not title:
+            return None
+
+        try:
+            results = self.zotero_client.items(
+                q=title,
+                qmode="titleCreatorYear",
+                limit=5,
+                itemType="-attachment",
+            )
+            if not results:
+                return None
+
+            # Prefer an exact title match
+            title_lower = title.lower()
+            for result in results:
+                if result.get("data", {}).get("title", "").lower() == title_lower:
+                    logger.info(
+                        f"Search enrichment matched {result.get('key')} for original key {item_key}"
+                    )
+                    return result
+
+            # Accept the first result as a best-effort match
+            return results[0]
+
+        except Exception as e:
+            logger.warning(f"Search-based enrichment failed for {item_key}: {e}")
+            return None
+
+    def _build_item_from_metadata(self, item_key: str, metadata: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Build a Zotero-API-compatible item dict from ChromaDB metadata.
+
+        Used as a fallback when the Zotero API cannot fetch the full item
+        (e.g. item exists only in a local library and was never synced).
+        """
+        # Tags are stored as a space-joined string; best-effort split
+        tags_str = metadata.get("tags", "")
+        tags_list = [{"tag": t} for t in tags_str.split() if t] if tags_str else []
+
+        # Creators are stored as a formatted string; parse back to list
+        creators_str = metadata.get("creators", "")
+        creators_list = self._parse_creators_string(creators_str) if creators_str else []
+
+        citation_key = metadata.get("citation_key", "")
+        extra = f"Citation Key: {citation_key}" if citation_key else ""
+
+        return {
+            "key": item_key,
+            "version": 0,
+            "data": {
+                "key": item_key,
+                "itemType": metadata.get("item_type", "unknown"),
+                "title": metadata.get("title", ""),
+                "abstractNote": "",
+                "date": metadata.get("date", ""),
+                "dateAdded": metadata.get("date_added", ""),
+                "dateModified": metadata.get("date_modified", ""),
+                "creators": creators_list,
+                "tags": tags_list,
+                "url": metadata.get("url", ""),
+                "DOI": metadata.get("doi", ""),
+                "publicationTitle": metadata.get("publication", ""),
+                "extra": extra,
+            }
+        }
+
     def _enrich_search_results(self, chroma_results: Dict[str, Any], query: str) -> List[Dict[str, Any]]:
-        """Enrich ChromaDB results with full Zotero item data."""
+        """
+        Enrich ChromaDB results with full Zotero item data.
+
+        Three-tier enrichment strategy:
+          1. Key-based API lookup  (skipped when no_keys=True or after a circuit
+             break caused by a 404 / timeout)
+          2. Title/author search via the Zotero Web API
+          3. Cached metadata from the vector database (always succeeds)
+        """
         enriched = []
-        
+
         if not chroma_results.get("ids") or not chroma_results["ids"][0]:
             return enriched
-        
+
         ids = chroma_results["ids"][0]
         distances = chroma_results.get("distances", [[]])[0]
         documents = chroma_results.get("documents", [[]])[0]
         metadatas = chroma_results.get("metadatas", [[]])[0]
-        
+
+        total = len(ids)
+        # Circuit breaker: once a key lookup fails, skip keys for remaining items
+        key_lookup_available = not self.no_keys
+
+        if self.no_keys and total > 0:
+            print(
+                f"[semantic search] --no-keys: enriching {total} results via "
+                "title/author search (key-based lookup skipped).",
+                flush=True,
+            )
+
         for i, item_key in enumerate(ids):
-            try:
-                # Get full item data from Zotero
-                zotero_item = self.zotero_client.item(item_key)
-                
-                enriched_result = {
-                    "item_key": item_key,
-                    "similarity_score": 1 - distances[i] if i < len(distances) else 0,
-                    "matched_text": documents[i] if i < len(documents) else "",
-                    "metadata": metadatas[i] if i < len(metadatas) else {},
-                    "zotero_item": zotero_item,
-                    "query": query
-                }
-                
-                enriched.append(enriched_result)
-                
-            except Exception as e:
-                logger.error(f"Error enriching result for item {item_key}: {e}")
-                # Include basic result even if enrichment fails
-                enriched.append({
-                    "item_key": item_key,
-                    "similarity_score": 1 - distances[i] if i < len(distances) else 0,
-                    "matched_text": documents[i] if i < len(documents) else "",
-                    "metadata": metadatas[i] if i < len(metadatas) else {},
-                    "query": query,
-                    "error": f"Could not fetch full item data: {e}"
-                })
-        
+            item_metadata = metadatas[i] if i < len(metadatas) else {}
+            from_fallback = False
+            zotero_item = None
+
+            # Tier 1: key-based API lookup
+            if key_lookup_available:
+                try:
+                    zotero_item = self._fetch_item_api(item_key)
+                except Exception as e:
+                    logger.warning(f"Key lookup failed for {item_key}: {e}")
+                    key_lookup_available = False  # circuit break for remaining items
+                    print(
+                        f"[semantic search] Key lookup failed ({e}). "
+                        "Switching to title/author search for remaining results.",
+                        flush=True,
+                    )
+
+            # Tier 2: title/author search
+            if zotero_item is None:
+                zotero_item = self._enrich_via_search(item_key, item_metadata)
+
+            # Tier 3: cached metadata only
+            if zotero_item is None:
+                zotero_item = self._build_item_from_metadata(item_key, item_metadata)
+                from_fallback = True
+
+            enriched_result = {
+                "item_key": item_key,
+                "similarity_score": 1 - distances[i] if i < len(distances) else 0,
+                "matched_text": documents[i] if i < len(documents) else "",
+                "metadata": item_metadata,
+                "zotero_item": zotero_item,
+                "query": query,
+            }
+            if from_fallback:
+                enriched_result["metadata_fallback"] = True
+
+            enriched.append(enriched_result)
+
         return enriched
     
     def get_database_status(self) -> Dict[str, Any]:
@@ -742,14 +878,19 @@ class ZoteroSemanticSearch:
             return False
 
 
-def create_semantic_search(config_path: Optional[str] = None) -> ZoteroSemanticSearch:
+def create_semantic_search(
+    config_path: Optional[str] = None,
+    no_keys: bool = False,
+) -> ZoteroSemanticSearch:
     """
     Create a ZoteroSemanticSearch instance.
-    
+
     Args:
         config_path: Path to configuration file
-        
+        no_keys: Skip key-based API enrichment; use title/author search instead.
+            Also respected via the ZOTERO_NO_KEYS env var.
+
     Returns:
         Configured ZoteroSemanticSearch instance
     """
-    return ZoteroSemanticSearch(config_path=config_path)
+    return ZoteroSemanticSearch(config_path=config_path, no_keys=no_keys)
