@@ -43,3 +43,5 @@ uv.lock
 # Local project docs
 CLAUDE.md
 .claude/
+README.local.md
+scripts/
