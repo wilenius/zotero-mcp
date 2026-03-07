@@ -732,7 +732,12 @@ class ZoteroSemanticSearch:
 
             # Prefer an exact title match
             title_lower = title.lower()
-            for result in results:
+            valid_results = [r for r in results if isinstance(r, dict)]
+            
+            if not valid_results:
+                return None
+            
+            for result in valid_results:
                 if result.get("data", {}).get("title", "").lower() == title_lower:
                     logger.info(
                         f"Search enrichment matched {result.get('key')} for original key {item_key}"
@@ -740,7 +745,7 @@ class ZoteroSemanticSearch:
                     return result
 
             # Accept the first result as a best-effort match
-            return results[0]
+            return valid_results[0]
 
         except Exception as e:
             logger.warning(f"Search-based enrichment failed for {item_key}: {e}")
